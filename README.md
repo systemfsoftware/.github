@@ -2,6 +2,12 @@
 
 Org-wide defaults. The shared Mergify merge policy lives in `.mergify.yml`; every repo extends it.
 
+## Pull request authors
+
+Only workers open pull requests. `kiro-systemf[bot]` is the review app: it reviews, approves and posts checks, and never authors a branch or a pull request. A pull request authored by that app is closed automatically and the rule is posted on it (the `Only workers open pull requests` rule in `.mergify.yml`).
+
+Every repository whose `.mergify.yml` starts with `extends: .github` inherits the rule. `workstation` and `younna-ai` keep their own Mergify configuration and repeat the rule there. A repository with no Mergify configuration is not covered.
+
 ## Subtree PRs
 
 A subtree PR merges with a merge commit, never a squash or a rebase.
