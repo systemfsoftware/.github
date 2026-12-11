@@ -125,9 +125,11 @@ pull_request_rules:
     actions:
       close:
         message: >-
-          Only workers can open pull requests. `kiro-systemf[bot]` is the review app: it reviews,
-          approves and posts checks, and never authors a branch or a pull request. This pull request
-          was closed automatically; re-open the change from a worker-owned branch.
+          Only workers can open pull requests. This pull request was opened by
+          `kiro-systemf[bot]`, the review app, so it was closed automatically. The review app
+          reviews, approves and posts checks; it never authors a branch or a pull request. Hand
+          the branch to a worker and open the pull request from the worker's identity; reopening
+          it as the review app will be closed again.
 
   - name: Approve Dependabot patch and minor updates
     conditions:
