@@ -182,8 +182,10 @@ commands_restrictions:
       - or:
           - sender-permission >= write
           - sender = kiro-systemf[bot]
+          - sender = systemfsoftware-worker[bot]
   requeue:
     conditions:
       - or:
           - sender-permission >= write
           - sender = kiro-systemf[bot]
+          - sender = systemfsoftware-worker[bot]
