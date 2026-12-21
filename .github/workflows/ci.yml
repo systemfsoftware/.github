@@ -1,7 +1,5 @@
 name: CI
 
-# One job on every pull request, with no path filter, so the required `check` is emitted for every change, docs-only
-# ones included. It fails on any YAML file that is empty, does not parse or repeats a key.
 on:
   push:
     branches: [main]
@@ -28,3 +26,6 @@ jobs:
         run: python3 -m pip install --user 'PyYAML==6.0.2'
       - name: Every YAML file parses, is not empty and repeats no key
         run: python3 .github/scripts/check-yaml.py .
+      - uses: denoland/setup-deno@v2
+      - name: Shared workflow and action tests
+        run: deno test --config=scripts/deno.jsonc --lock=scripts/deno.lock --frozen --allow-read --allow-write --allow-env --allow-run scripts/tools/

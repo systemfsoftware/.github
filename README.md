@@ -2,6 +2,30 @@
 
 Org-wide defaults. The shared Mergify merge policy lives in `.mergify.yml`; every repo extends it.
 
+## Reusable workflows
+
+The shared reusable workflows live in `.github/workflows/` and their composite actions in `.github/actions/`.
+
+| Workflow | Does |
+| --- | --- |
+| [`reusable-checks.yml`](.github/workflows/reusable-checks.yml) | Plan, lint lanes, packed test jobs, test timings and the gate for a pnpm workspace |
+| [`reusable-ci.yml`](.github/workflows/reusable-ci.yml) | One job per pull request: the fast command on a pull request, the full command on a queue draft and main |
+| [`reusable-mutation.yml`](.github/workflows/reusable-mutation.yml) | Diff-scoped mutation on main and a clean full run |
+| [`reusable-nix.yml`](.github/workflows/reusable-nix.yml) | Flake outputs per system, with a cross-system compare |
+| [`conflict-check.yml`](.github/workflows/conflict-check.yml) | Fails a pull request that conflicts with its base |
+
+Call them pinned by full commit SHA:
+
+```yaml
+uses: systemfsoftware/.github/.github/workflows/reusable-checks.yml@<full commit sha>
+```
+
+The inputs, prerequisites and failure codes are documented in
+[`systemfsoftware/.github/AGENTS.md`](https://github.com/systemfsoftware/systemfsoftware/blob/main/.github/AGENTS.md).
+The Deno tools the workflows use (`test-timings`, `mutation`, `classify-diff`) stay in
+`systemfsoftware/systemfsoftware` under `scripts/tools/`; `sfs-tools` checks them out at the commit pinned in its
+`action.yml`.
+
 ## Subtree PRs
 
 A subtree PR merges with a merge commit, never a squash or a rebase.

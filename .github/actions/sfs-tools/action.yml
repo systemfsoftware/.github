@@ -1,0 +1,44 @@
+name: systemfsoftware tools
+description: >-
+  Check out systemfsoftware's scripts/ at the pinned commit and put its Deno tools on PATH as `test-timings`, `mutation`
+  and `classify-diff`
+runs:
+  using: composite
+  steps:
+    - id: checkout
+      name: Check out the tools
+      continue-on-error: true
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: systemfsoftware/systemfsoftware
+        ref: 47d0a70304958561d17f8d74bd026ecc866be65a
+        path: .sfs-tools
+        sparse-checkout: scripts
+        persist-credentials: false
+    - id: deno
+      name: Install Deno
+      continue-on-error: true
+      uses: denoland/setup-deno@v2
+    - name: The tools are available
+      if: steps.checkout.outcome == 'failure' || steps.deno.outcome == 'failure'
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/sfs-logs"
+        [ -s "$RUNNER_TEMP/sfs-reason" ] || echo tools-ref-missing > "$RUNNER_TEMP/sfs-reason"
+        echo "::error title=tools-ref-missing::could not check out systemfsoftware's tools at the pinned commit, or install Deno; read the tools step logs and re-run the job"
+        exit 1
+    - name: Tools on PATH
+      shell: bash
+      run: |
+        scripts="$GITHUB_WORKSPACE/.sfs-tools/scripts"
+        bin="$RUNNER_TEMP/sfs-tools/bin"
+        mkdir -p "$bin"
+        tool() {
+          printf '#!/usr/bin/env bash\nexec deno run --config=%s/deno.jsonc --lock=%s/deno.lock --frozen %s %s/tools/%s "$@"\n' \
+            "$scripts" "$scripts" "$2" "$scripts" "$3" > "$bin/$1"
+          chmod +x "$bin/$1"
+        }
+        tool test-timings '--allow-read --allow-write --allow-env --allow-run=pnpm' test-timings.ts
+        tool mutation '--allow-read --allow-write --allow-env --allow-run --allow-net=api.github.com' mutation.ts
+        tool classify-diff '--allow-read --allow-write --allow-env' classify-diff.ts
+        echo "$bin" >> "$GITHUB_PATH"
