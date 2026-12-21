@@ -51,7 +51,6 @@ defaults:
   # Consumer queue convention for subtree PRs (merge commit, never squash or rebase): see README, "Subtree PRs".
 
 merge_queue:
-  mode: serial
   max_parallel_checks: 3
   reset_on_external_merge: always
   queue_controls_comment: false
