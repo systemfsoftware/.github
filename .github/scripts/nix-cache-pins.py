@@ -171,13 +171,14 @@ def eval_environment() -> dict[str, str]:
         "NIX_CONFIG",
         "GH_TOKEN",
         "GITHUB_TOKEN",
-        "GIT_CONFIG_GLOBAL",
         "GIT_CONFIG_SYSTEM",
         "GIT_ASKPASS",
         "SSH_AUTH_SOCK",
     }
     env = {name: value for name, value in os.environ.items() if name not in blocked}
     env["NIX_USER_CONF_FILES"] = NIX_CONFIG_PATH
+    env["GIT_CONFIG_GLOBAL"] = GIT_CONFIG_PATH
+    env["GIT_TERMINAL_PROMPT"] = "0"
     return env
 
 
@@ -453,6 +454,8 @@ def evaluate_error_class(stderr: str, returncode: int) -> str:
     if re.search(r"cannot build .* during evaluation|allow-import-from-derivation|platform mismatch|failed to find a machine for remote build", text):
         return "import_from_derivation"
     if re.search(r"unable to download|failed to download|http error 4\d\d|not found|repository not found|does not exist|could not find|error fetching|could not resolve", text):
+        return "flake_fetch"
+    if re.search(r"permission denied \(publickey\)|host key verification failed|could not read from remote repository", text):
         return "flake_fetch"
     if re.search(r"is not a flake|does not provide a .flake.|does not have a 'flake'", text):
         return "not_a_flake"
