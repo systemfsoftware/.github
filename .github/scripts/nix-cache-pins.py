@@ -447,6 +447,26 @@ def error_class(error: BaseException) -> str:
     return "discovery_error"
 
 
+def flake_fetch_reason(stderr: str, returncode: int) -> str:
+    text = stderr.lower()
+    if returncode == 124 or re.search(r"timed out|timeout", text):
+        return "timeout"
+    status = re.search(r"(?:http error|http|status)\s*(\d{3})", text)
+    if status:
+        return f"http_{status.group(1)}"
+    if re.search(r"could not resolve host|name or service not known|temporary failure in name resolution|getaddrinfo|\bdns\b", text):
+        return "dns"
+    if re.search(r"\bssl\b|\btls\b|certificate|handshake", text):
+        return "tls"
+    if re.search(r"connection reset|reset by peer|broken pipe", text):
+        return "connection_reset"
+    if re.search(r"not found|does not exist|repository not found", text):
+        return "not_found"
+    if re.search(r"permission denied|access denied|authentication failed|publickey", text):
+        return "permission_denied"
+    return "other"
+
+
 def evaluate_error_class(stderr: str, returncode: int) -> str:
     text = stderr.lower()
     if re.search(r"cannot update unlocked flake input", text):
@@ -482,7 +502,7 @@ def short_pin_hash(repo_name: str, rev: str) -> str:
     return hashlib.sha256(f"{repo_name}\n{rev}".encode("utf-8")).hexdigest()[:12]
 
 
-def nix_eval_json(expression: str, timeout: int) -> tuple[object | None, str | None]:
+def nix_eval_json(expression: str, timeout: int) -> tuple[object | None, str | None, str | None]:
     command = [
         "nix",
         "--extra-experimental-features",
@@ -504,13 +524,15 @@ def nix_eval_json(expression: str, timeout: int) -> tuple[object | None, str | N
             env=eval_environment(),
         )
     except subprocess.TimeoutExpired:
-        return None, "timeout"
+        return None, "timeout", None
     if result.returncode != 0:
-        return None, evaluate_error_class(result.stderr, result.returncode)
+        failure = evaluate_error_class(result.stderr, result.returncode)
+        reason = flake_fetch_reason(result.stderr, result.returncode) if failure == "flake_fetch" else None
+        return None, failure, reason
     try:
-        return json.loads(result.stdout), None
+        return json.loads(result.stdout), None, None
     except json.JSONDecodeError:
-        return None, "invalid_evaluation_output"
+        return None, "invalid_evaluation_output", None
 
 
 def package_set_nix(reference: str, system: str) -> str:
@@ -591,61 +613,80 @@ def store_hashes_from_values(values: object) -> list[str] | None:
     return sorted(hashes)
 
 
-def evaluate_pin(repo_name: str, rev: str, batch_timeout: int, package_timeout: int, jobs: int) -> tuple[list[str], str | None, list[tuple[str, str]]]:
-    evaluated, failure = nix_eval_json(batch_expression(repo_name, rev), batch_timeout)
+def evaluate_pin(repo_name: str, rev: str, batch_timeout: int, package_timeout: int, jobs: int) -> tuple[list[str], str | None, list[tuple[str, str]], str | None]:
+    evaluated, failure, reason = nix_eval_json(batch_expression(repo_name, rev), batch_timeout)
     if failure is None:
         hashes = store_hashes_from_values(evaluated)
         if hashes is not None:
-            return hashes, None, []
+            return hashes, None, [], None
         failure = "invalid_evaluation_output"
 
-    names, names_failure = nix_eval_json(package_names_expression(repo_name, rev), package_timeout)
+    names, names_failure, names_reason = nix_eval_json(package_names_expression(repo_name, rev), package_timeout)
     if names_failure is not None:
-        return [], names_failure, []
+        return [], names_failure, [], names_reason
     if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
-        return [], "invalid_evaluation_output", []
+        return [], "invalid_evaluation_output", [], None
 
-    present, present_failure = nix_eval_json(has_devshell_expression(repo_name, rev), package_timeout)
+    present, present_failure, present_reason = nix_eval_json(has_devshell_expression(repo_name, rev), package_timeout)
     if present_failure is not None:
-        return [], present_failure, []
+        return [], present_failure, [], present_reason
     if not isinstance(present, bool):
-        return [], "invalid_evaluation_output", []
+        return [], "invalid_evaluation_output", [], None
 
     items = [("package", package_name) for package_name in sorted(names)]
     if present:
         items.append(("devshell", "default"))
 
-    def evaluate_item(item: tuple[str, str]) -> tuple[str | None, str | None, tuple[str, str] | None]:
+    def evaluate_item(item: tuple[str, str]) -> tuple[str | None, str | None, tuple[str, str] | None, str | None]:
         kind, member = item
         expression = package_expression(repo_name, rev, member) if kind == "package" else devshell_expression(repo_name, rev)
-        value, item_failure = nix_eval_json(expression, package_timeout)
+        value, item_failure, item_reason = nix_eval_json(expression, package_timeout)
         if item_failure is not None:
             if item_failure in ("assertion_failed", "throw"):
-                return None, None, (kind, item_failure)
-            return item_failure, None, None
+                return None, None, (kind, item_failure), None
+            return item_failure, None, None, item_reason
         if value is None:
-            return None, None, None
+            return None, None, None, None
         if not isinstance(value, str):
-            return "invalid_evaluation_output", None, None
+            return "invalid_evaluation_output", None, None, None
         match = STORE_PATH_RE.match(value)
         if not match:
-            return "invalid_evaluation_output", None, None
-        return None, match.group(1), None
+            return "invalid_evaluation_output", None, None, None
+        return None, match.group(1), None, None
 
     hashes = set()
     skipped: list[tuple[str, str]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
         results = list(pool.map(evaluate_item, items))
-    for item_failure, store_hash, skipped_item in results:
+    for item_failure, store_hash, skipped_item, item_reason in results:
         if item_failure is not None:
-            return [], item_failure, []
+            return [], item_failure, [], item_reason
         if skipped_item is not None:
             skipped.append(skipped_item)
         if store_hash is not None:
             hashes.add(store_hash)
     if not items:
-        return [], failure or "invalid_evaluation_output", []
-    return sorted(hashes), None, skipped
+        return [], failure or "invalid_evaluation_output", [], reason
+    return sorted(hashes), None, skipped, None
+
+
+RETRY_DELAYS = (10, 30)
+
+
+def evaluate_pin_with_retries(
+    pin: tuple[str, str],
+    evaluate: object,
+    sleep: object = time.sleep,
+) -> tuple[list[str], str | None, list[tuple[str, str]], str | None, bool]:
+    retried = False
+    attempt = 0
+    while True:
+        found, failure, skipped, reason = evaluate(pin)
+        if failure != "flake_fetch" or attempt >= len(RETRY_DELAYS):
+            return found, failure, skipped, reason, retried
+        sleep(RETRY_DELAYS[attempt])
+        retried = True
+        attempt += 1
 
 
 def evaluate_pins(
@@ -654,13 +695,14 @@ def evaluate_pins(
     jobs: int,
     batch_timeout: int,
     package_timeout: int,
-) -> tuple[list[str], collections.Counter[str], list[tuple[str, str]], list[str], collections.Counter[str], list[tuple[str, str, str]]]:
+) -> tuple[list[str], collections.Counter[str], list[tuple[str, str, str | None]], list[str], collections.Counter[str], list[tuple[str, str, str]], int]:
     hashes: set[str] = set()
     failures: collections.Counter[str] = collections.Counter()
-    failed_pins: list[tuple[str, str]] = []
+    failed_pins: list[tuple[str, str, str | None]] = []
     missing_pins: list[str] = []
     skipped: collections.Counter[str] = collections.Counter()
     skipped_pins: list[tuple[str, str, str]] = []
+    retried_pins = 0
     known: list[tuple[str, str]] = []
     for pin in sorted(pins):
         if pin[0].lower() in known_repos:
@@ -668,23 +710,29 @@ def evaluate_pins(
         else:
             missing_pins.append(short_pin_hash(pin[0], pin[1]))
 
-    def task(pin: tuple[str, str]) -> tuple[tuple[str, str], list[str], str | None, list[tuple[str, str]]]:
-        return pin, *evaluate_pin(pin[0], pin[1], batch_timeout, package_timeout, jobs)
+    def task(pin: tuple[str, str]) -> tuple[tuple[str, str], list[str], str | None, list[tuple[str, str]], str | None, bool]:
+        found, failure, skipped_items, reason, retried = evaluate_pin_with_retries(
+            pin,
+            lambda item: evaluate_pin(item[0], item[1], batch_timeout, package_timeout, jobs),
+        )
+        return pin, found, failure, skipped_items, reason, retried
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
         futures = [pool.submit(task, pin) for pin in known]
         for future in concurrent.futures.as_completed(futures):
-            pin, found, failure, skipped_items = future.result()
+            pin, found, failure, skipped_items, reason, retried = future.result()
+            if retried:
+                retried_pins += 1
             if failure is not None:
                 failures[failure] += 1
-                failed_pins.append((short_pin_hash(pin[0], pin[1]), failure))
+                failed_pins.append((short_pin_hash(pin[0], pin[1]), failure, reason))
             else:
                 hashes.update(found)
                 digest = short_pin_hash(pin[0], pin[1])
                 for kind, item_failure in skipped_items:
                     skipped[f"{kind}_{item_failure}"] += 1
                     skipped_pins.append((digest, kind, item_failure))
-    return sorted(hashes), failures, sorted(failed_pins), sorted(missing_pins), skipped, sorted(skipped_pins)
+    return sorted(hashes), failures, sorted(failed_pins), sorted(missing_pins), skipped, sorted(skipped_pins), retried_pins
 
 
 def append_summary(lines: list[str]) -> None:
@@ -739,7 +787,7 @@ def main() -> int:
                 ]
             )
             return 1
-        hashes, evaluation_failures, failed_pins, missing_pins, skipped, skipped_pins = evaluate_pins(
+        hashes, evaluation_failures, failed_pins, missing_pins, skipped, skipped_pins, retried_pins = evaluate_pins(
             pins,
             {repo["name"].lower() for repo in repos},
             jobs,
@@ -757,6 +805,7 @@ def main() -> int:
             f"- Root flakes pinned at their head: {discovered['root_flakes']}",
             f"- Pinned revisions: {len(pins)}",
             f"- Pins skipped (repository absent): {len(missing_pins)}",
+            f"- Pins retried after flake_fetch: {retried_pins}",
         ]
         for digest in missing_pins:
             lines.append(f"- skipped pin {digest}: repository_absent")
@@ -770,8 +819,9 @@ def main() -> int:
             total = sum(evaluation_failures.values())
             details = ", ".join(f"{name}: {count}" for name, count in sorted(evaluation_failures.items()))
             lines.append(f"- Evaluation failures: {total} ({details})")
-            for digest, failure in failed_pins:
-                lines.append(f"- failed pin {digest}: {failure}")
+            for digest, failure, reason in failed_pins:
+                detail = f":{reason}" if reason else ""
+                lines.append(f"- failed pin {digest}: {failure}{detail}")
             lines.append("- No artifact uploaded.")
             append_summary(lines)
             return 1
