@@ -13,10 +13,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  pins:
-    name: publish pinned store-path hashes
-    runs-on: ubuntu-latest
+  evaluate:
+    name: evaluate ${{ matrix.system }} pins
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            runner: ubuntu-latest
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -34,11 +42,45 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           NIX_CACHE_ORG: systemfsoftware
-          NIX_CACHE_SYSTEMS: x86_64-linux,aarch64-linux
+          NIX_CACHE_SYSTEM: ${{ matrix.system }}
           NIX_CACHE_PIN_DIR: ${{ runner.temp }}/nix-cache-pins
+          NIX_CACHE_RESULT_FILE: ${{ runner.temp }}/nix-cache-pin-results/pins-${{ matrix.system }}.json
+          NIX_CACHE_RUN_ID: ${{ github.run_id }}
+          NIX_CACHE_RUN_ATTEMPT: ${{ github.run_attempt }}
           NIX_CACHE_EVAL_JOBS: "6"
-          NIX_CACHE_EVAL_TIMEOUT: "900"
+          NIX_CACHE_BATCH_TIMEOUT: "900"
+          NIX_CACHE_PACKAGE_TIMEOUT: "600"
         run: python3 .github/scripts/nix-cache-pins.py
+      - name: Upload system pin result
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: nix-cache-pins-${{ matrix.system }}
+          path: ${{ runner.temp }}/nix-cache-pin-results/pins-${{ matrix.system }}.json
+          retention-days: 7
+          if-no-files-found: error
+  join:
+    name: join pinned store-path hashes
+    needs: evaluate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Download system pin results
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: nix-cache-pins-*
+          path: ${{ runner.temp }}/nix-cache-pin-results
+          merge-multiple: true
+      - name: Join pin hashes
+        env:
+          NIX_CACHE_RESULT_DIR: ${{ runner.temp }}/nix-cache-pin-results
+          NIX_CACHE_PIN_DIR: ${{ runner.temp }}/nix-cache-pins
+          NIX_CACHE_EXPECTED_SYSTEMS: x86_64-linux,aarch64-linux
+          NIX_CACHE_RUN_ID: ${{ github.run_id }}
+          NIX_CACHE_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: python3 .github/scripts/nix-cache-pins.py merge
       - name: Upload pin hashes
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
