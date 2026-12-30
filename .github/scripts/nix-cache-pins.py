@@ -212,7 +212,8 @@ def list_installation_repos() -> list[dict]:
                 raise PinError("listing installation repositories returned a repository without a name or default branch")
             if not full_name.startswith(f"{ORG}/"):
                 raise PinError("listing installation repositories returned a repository outside the organization")
-            repos.append({"name": name, "full_name": full_name, "default_branch": branch})
+            inactive = entry.get("archived") is True or entry.get("disabled") is True
+            repos.append({"name": name, "full_name": full_name, "default_branch": branch, "inactive": inactive})
         if len(entries) < 100:
             break
         page += 1
@@ -397,6 +398,7 @@ def discover_repo(repo: dict, repos_by_name: dict[str, str]) -> tuple[set[tuple[
 
 def discover_pins(repos: list[dict]) -> dict:
     repos_by_name = {repo["name"].lower(): repo["name"] for repo in repos}
+    active_repos = [repo for repo in repos if not repo.get("inactive")]
     pins: set[tuple[str, str]] = set()
     lock_count = 0
     workflow_count = 0
@@ -412,8 +414,8 @@ def discover_pins(repos: list[dict]) -> dict:
         except Exception:
             return set(), 0, 0, False, "unexpected_discovery_error"
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, max(1, len(repos)))) as pool:
-        futures = [pool.submit(task, repo) for repo in repos]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, max(1, len(active_repos)))) as pool:
+        futures = [pool.submit(task, repo) for repo in active_repos]
         for future in concurrent.futures.as_completed(futures):
             found, locks, workflows, has_root, failure = future.result()
             if failure is not None:
@@ -427,6 +429,7 @@ def discover_pins(repos: list[dict]) -> dict:
     return {
         "pins": pins,
         "repositories": len(repos),
+        "inactive_repositories": len(repos) - len(active_repos),
         "lock_files": lock_count,
         "workflow_files": workflow_count,
         "root_flakes": root_flake_count,
@@ -453,11 +456,13 @@ def evaluate_error_class(stderr: str, returncode: int) -> str:
         return "flake_fetch"
     if re.search(r"is not a flake|does not provide a .flake.|does not have a 'flake'", text):
         return "not_a_flake"
+    if re.search(r"while calling the 'throw' builtin", text):
+        return "throw"
     if re.search(r"evaluation aborted|evaluation aborted\(", text):
         return "evaluation_aborted"
     if re.search(r"infinite recursion", text):
         return "infinite_recursion"
-    if re.search(r"assertion|assert condition", text):
+    if re.search(r"assertion '.*' failed|failed assertion", text):
         return "assertion_failed"
     if re.search(r"attribute .* missing", text):
         return "missing_attribute"
@@ -483,6 +488,7 @@ def nix_eval_json(expression: str, timeout: int) -> tuple[object | None, str | N
         "--pure-eval",
         "--json",
         "--no-update-lock-file",
+        "--show-trace",
         "--expr",
         expression,
     ]
@@ -564,8 +570,7 @@ def devshell_expression(repo_name: str, rev: str) -> str:
     return f"""
 let
 {body}
-  result = builtins.tryEval ((builtins.getAttr "default" shells).inputDerivation.outPath);
-in if result.success then result.value else null
+in (builtins.getAttr "default" shells).inputDerivation.outPath
 """
 
 
@@ -583,58 +588,61 @@ def store_hashes_from_values(values: object) -> list[str] | None:
     return sorted(hashes)
 
 
-def evaluate_pin(repo_name: str, rev: str, batch_timeout: int, package_timeout: int, jobs: int) -> tuple[list[str], str | None]:
+def evaluate_pin(repo_name: str, rev: str, batch_timeout: int, package_timeout: int, jobs: int) -> tuple[list[str], str | None, list[tuple[str, str]]]:
     evaluated, failure = nix_eval_json(batch_expression(repo_name, rev), batch_timeout)
     if failure is None:
         hashes = store_hashes_from_values(evaluated)
         if hashes is not None:
-            return hashes, None
+            return hashes, None, []
         failure = "invalid_evaluation_output"
 
     names, names_failure = nix_eval_json(package_names_expression(repo_name, rev), package_timeout)
     if names_failure is not None:
-        return [], names_failure
+        return [], names_failure, []
     if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
-        return [], "invalid_evaluation_output"
+        return [], "invalid_evaluation_output", []
 
     present, present_failure = nix_eval_json(has_devshell_expression(repo_name, rev), package_timeout)
     if present_failure is not None:
-        return [], present_failure
+        return [], present_failure, []
     if not isinstance(present, bool):
-        return [], "invalid_evaluation_output"
+        return [], "invalid_evaluation_output", []
 
     items = [("package", package_name) for package_name in sorted(names)]
     if present:
         items.append(("devshell", "default"))
 
-    def evaluate_item(item: tuple[str, str]) -> tuple[str | None, str | None]:
+    def evaluate_item(item: tuple[str, str]) -> tuple[str | None, str | None, tuple[str, str] | None]:
         kind, member = item
         expression = package_expression(repo_name, rev, member) if kind == "package" else devshell_expression(repo_name, rev)
         value, item_failure = nix_eval_json(expression, package_timeout)
         if item_failure is not None:
-            if kind == "devshell":
-                return None, None
-            return item_failure, None
+            if item_failure in ("assertion_failed", "throw"):
+                return None, None, (kind, item_failure)
+            return item_failure, None, None
         if value is None:
-            return None, None
+            return None, None, None
         if not isinstance(value, str):
-            return "invalid_evaluation_output", None
+            return "invalid_evaluation_output", None, None
         match = STORE_PATH_RE.match(value)
         if not match:
-            return "invalid_evaluation_output", None
-        return None, match.group(1)
+            return "invalid_evaluation_output", None, None
+        return None, match.group(1), None
 
     hashes = set()
+    skipped: list[tuple[str, str]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
         results = list(pool.map(evaluate_item, items))
-    for item_failure, store_hash in results:
+    for item_failure, store_hash, skipped_item in results:
         if item_failure is not None:
-            return [], item_failure
+            return [], item_failure, []
+        if skipped_item is not None:
+            skipped.append(skipped_item)
         if store_hash is not None:
             hashes.add(store_hash)
     if not items:
-        return [], failure or "invalid_evaluation_output"
-    return sorted(hashes), None
+        return [], failure or "invalid_evaluation_output", []
+    return sorted(hashes), None, skipped
 
 
 def evaluate_pins(
@@ -643,11 +651,13 @@ def evaluate_pins(
     jobs: int,
     batch_timeout: int,
     package_timeout: int,
-) -> tuple[list[str], collections.Counter[str], list[tuple[str, str]], list[str]]:
+) -> tuple[list[str], collections.Counter[str], list[tuple[str, str]], list[str], collections.Counter[str], list[tuple[str, str, str]]]:
     hashes: set[str] = set()
     failures: collections.Counter[str] = collections.Counter()
     failed_pins: list[tuple[str, str]] = []
     missing_pins: list[str] = []
+    skipped: collections.Counter[str] = collections.Counter()
+    skipped_pins: list[tuple[str, str, str]] = []
     known: list[tuple[str, str]] = []
     for pin in sorted(pins):
         if pin[0].lower() in known_repos:
@@ -655,19 +665,23 @@ def evaluate_pins(
         else:
             missing_pins.append(short_pin_hash(pin[0], pin[1]))
 
-    def task(pin: tuple[str, str]) -> tuple[tuple[str, str], list[str], str | None]:
+    def task(pin: tuple[str, str]) -> tuple[tuple[str, str], list[str], str | None, list[tuple[str, str]]]:
         return pin, *evaluate_pin(pin[0], pin[1], batch_timeout, package_timeout, jobs)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
         futures = [pool.submit(task, pin) for pin in known]
         for future in concurrent.futures.as_completed(futures):
-            pin, found, failure = future.result()
+            pin, found, failure, skipped_items = future.result()
             if failure is not None:
                 failures[failure] += 1
                 failed_pins.append((short_pin_hash(pin[0], pin[1]), failure))
             else:
                 hashes.update(found)
-    return sorted(hashes), failures, sorted(failed_pins), sorted(missing_pins)
+                digest = short_pin_hash(pin[0], pin[1])
+                for kind, item_failure in skipped_items:
+                    skipped[f"{kind}_{item_failure}"] += 1
+                    skipped_pins.append((digest, kind, item_failure))
+    return sorted(hashes), failures, sorted(failed_pins), sorted(missing_pins), skipped, sorted(skipped_pins)
 
 
 def append_summary(lines: list[str]) -> None:
@@ -716,12 +730,13 @@ def main() -> int:
                     "",
                     f"- System: {SYSTEM}",
                     f"- Repositories read: {discovered['repositories']}",
+                    f"- Inactive repositories skipped: {discovered['inactive_repositories']}",
                     f"- Discovery failures: {total} ({details})",
                     "- No artifact uploaded.",
                 ]
             )
             return 1
-        hashes, evaluation_failures, failed_pins, missing_pins = evaluate_pins(
+        hashes, evaluation_failures, failed_pins, missing_pins, skipped, skipped_pins = evaluate_pins(
             pins,
             {repo["name"].lower() for repo in repos},
             jobs,
@@ -733,6 +748,7 @@ def main() -> int:
             "",
             f"- System: {SYSTEM}",
             f"- Repositories read: {discovered['repositories']}",
+            f"- Inactive repositories skipped: {discovered['inactive_repositories']}",
             f"- Lock files read: {discovered['lock_files']}",
             f"- Workflow files read: {discovered['workflow_files']}",
             f"- Root flakes pinned at their head: {discovered['root_flakes']}",
@@ -741,6 +757,12 @@ def main() -> int:
         ]
         for digest in missing_pins:
             lines.append(f"- skipped pin {digest}: repository_absent")
+        if skipped:
+            total_skipped = sum(skipped.values())
+            details = ", ".join(f"{name}: {count}" for name, count in sorted(skipped.items()))
+            lines.append(f"- Skipped package/devshell evaluations: {total_skipped} ({details})")
+            for digest, kind, item_failure in skipped_pins:
+                lines.append(f"- skipped {kind} {digest}: {item_failure}")
         if evaluation_failures:
             total = sum(evaluation_failures.values())
             details = ", ".join(f"{name}: {count}" for name, count in sorted(evaluation_failures.items()))
